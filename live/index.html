@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Paredazo Live</title>
+<meta name="description" content="Ein Padel-Match live verfolgen, ohne App.">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#0b0b0d">
+<link rel="icon" href="../icon.png">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="stylesheet" href="../style.css">
+<style>
+  main { padding-top: 32px; }
+  .board { background: var(--card); border: 1px solid var(--line); border-radius: 22px; overflow: hidden; margin: 20px 0 14px; }
+  .row { display: grid; grid-template-columns: 14px 1fr auto auto auto; align-items: center; gap: 10px; padding: 18px 18px; }
+  .row + .row { border-top: 1px solid var(--line); }
+  .serve { width: 9px; height: 9px; border-radius: 50%; background: #d6ec6a; visibility: hidden; }
+  .row.serving .serve { visibility: visible; }
+  .names { font-weight: 600; font-size: 18px; line-height: 1.25; overflow-wrap: anywhere; }
+  .row.lost .names { color: var(--muted); }
+  .sets { display: flex; gap: 12px; font-variant-numeric: tabular-nums; color: var(--muted); font-size: 18px; }
+  .sets .won { color: var(--text); font-weight: 600; }
+  .games { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 22px; min-width: 18px; text-align: right; }
+  .points { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 22px; min-width: 52px; text-align: center; padding: 6px 0; border-radius: 10px; background: rgba(143, 132, 242, 0.16); color: var(--text); transition: background .25s; }
+  .row.them .points { background: var(--line); }
+  .points.flash { background: var(--accent); color: #fff; }
+  .meta { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 15px; }
+  .status { color: var(--accent); font-weight: 600; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #e8707f; margin-right: 6px; vertical-align: 1px; animation: pulse 2s infinite; }
+  .ended .dot { background: var(--muted); animation: none; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  form { display: flex; gap: 10px; margin-top: 20px; }
+  input { flex: 1; min-width: 0; font: inherit; font-size: 28px; letter-spacing: .3em; text-align: center; padding: 12px; border-radius: 14px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
+  button { font: inherit; font-weight: 600; padding: 0 22px; border-radius: 14px; border: 0; background: var(--accent); color: #fff; cursor: pointer; }
+  .hidden { display: none; }
+  .note { margin-top: 18px; }
+  @media (max-width: 380px) { .row { gap: 8px; padding: 16px 14px; } .sets { gap: 8px; } }
+</style>
+</head>
+<body>
+<main>
+  <header><a href="../"><img src="../icon.png" alt=""></a><a href="../" class="brand">Paredazo</a></header>
+
+  <section id="ask">
+    <p class="eyebrow">Live zuschauen</p>
+    <h1>Code eingeben</h1>
+    <p class="muted">Den vierstelligen Code bekommst du von dem, der das Match zählt.</p>
+    <form id="form">
+      <input id="code" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" placeholder="0000" aria-label="Live-Code">
+      <button type="submit">Ansehen</button>
+    </form>
+    <p id="ask-error" class="muted note"></p>
+  </section>
+
+  <section id="live" class="hidden">
+    <p class="eyebrow" id="headline"><span class="dot"></span>Live</p>
+    <div class="board">
+      <div class="row us" id="row-us"><span class="serve"></span><span class="names"></span><span class="sets"></span><span class="games"></span><span class="points"></span></div>
+      <div class="row them" id="row-them"><span class="serve"></span><span class="names"></span><span class="sets"></span><span class="games"></span><span class="points"></span></div>
+    </div>
+    <div class="meta"><span class="status" id="status"></span><span id="venue"></span></div>
+    <p class="muted note" id="updated"></p>
+  </section>
+
+  <footer>Mit <a href="../">Paredazo</a> gezählt · <a href="../datenschutz.html">Datenschutz</a></footer>
+</main>
+
+<script src="https://cdn.apple-cloudkit.com/ck/2/cloudkit.js" async></script>
+<script>
+// Öffentlicher Lese-Schlüssel für die öffentliche CloudKit-Datenbank (CloudKit Console › API Access › API Tokens).
+// Er erlaubt nur Lesen von Einträgen, die ohnehin jeder mit dem Code sehen darf.
+const API_TOKEN = "";
+const CONTAINER = "iCloud.de.niklasdell.paredazo";
+const POLL_MS = 3000;
+const LIFETIME_MS = 6 * 3600 * 1000;
+
+const $ = (id) => document.getElementById(id);
+let database = null;
+let lastPoints = { us: null, them: null };
+let timer = null;
+
+function dayKey(date) {
+  return date.getUTCFullYear().toString() +
+    String(date.getUTCMonth() + 1).padStart(2, "0") +
+    String(date.getUTCDate()).padStart(2, "0");
+}
+
+// Wie in der App: heute oder, kurz nach Mitternacht (UTC), gestern.
+function candidateNames(code) {
+  const now = new Date();
+  const names = [`live-${code}-${dayKey(now)}`];
+  const earlier = `live-${code}-${dayKey(new Date(now.getTime() - LIFETIME_MS))}`;
+  if (earlier !== names[0]) names.push(earlier);
+  return names;
+}
+
+function decodeState(base64) {
+  const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+async function fetchMatch(code) {
+  const response = await database.fetchRecords(candidateNames(code));
+  const found = (response.records || []).filter((r) => !r.serverErrorCode && r.fields && r.fields.state);
+  if (!found.length) return null;
+  const record = found.sort((a, b) => (b.fields.updatedAt?.value || 0) - (a.fields.updatedAt?.value || 0))[0];
+  return {
+    snapshot: decodeState(record.fields.state.value),
+    active: !!(record.fields.active && record.fields.active.value),
+    updatedAt: record.fields.updatedAt ? new Date(record.fields.updatedAt.value) : null,
+  };
+}
+
+function renderRow(el, row, team) {
+  el.querySelector(".names").textContent = row.names;
+  const sets = el.querySelector(".sets");
+  sets.replaceChildren();
+  el.classList.toggle("serving", !!row.serving);
+  el.classList.toggle("lost", false);
+  for (const value of row.sets) {
+    const span = document.createElement("span");
+    span.textContent = value;
+    sets.appendChild(span);
+  }
+  el.querySelector(".games").textContent = row.points === "" ? "" : row.games;
+  const points = el.querySelector(".points");
+  points.textContent = row.points || (row.won ? "✓" : "");
+  points.style.visibility = row.points === "" && !row.won ? "hidden" : "visible";
+  if (lastPoints[team] !== null && lastPoints[team] !== row.points && row.points !== "") {
+    points.classList.add("flash");
+    setTimeout(() => points.classList.remove("flash"), 1600);
+  }
+  lastPoints[team] = row.points;
+}
+
+function markSetWinners(us, them) {
+  const usSets = $("row-us").querySelectorAll(".sets span");
+  const themSets = $("row-them").querySelectorAll(".sets span");
+  us.sets.forEach((value, i) => {
+    const a = Number(value), b = Number(them.sets[i]);
+    if (a > b) usSets[i]?.classList.add("won"); else themSets[i]?.classList.add("won");
+  });
+}
+
+function render(match) {
+  const display = match.snapshot.display;
+  if (!display) {
+    $("status").textContent = "Bitte die Paredazo-App aktualisieren, dann erscheint hier der Spielstand.";
+    return;
+  }
+  renderRow($("row-us"), display.us, "us");
+  renderRow($("row-them"), display.them, "them");
+  markSetWinners(display.us, display.them);
+  if (display.finished) {
+    $("row-us").classList.toggle("lost", !display.us.won);
+    $("row-them").classList.toggle("lost", !display.them.won);
+  }
+  const ended = display.finished || !match.active;
+  $("live").classList.toggle("ended", ended);
+  $("headline").lastChild.textContent = ended ? "Beendet" : "Live";
+  $("status").textContent = display.status;
+  $("venue").textContent = display.venue || "";
+  if (match.updatedAt) {
+    $("updated").textContent = "Stand von " + match.updatedAt.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) + " Uhr";
+  }
+  document.title = `${display.us.names} – ${display.them.names} · Paredazo Live`;
+}
+
+async function follow(code) {
+  $("ask-error").textContent = "Suche Match …";
+  try {
+    const match = await fetchMatch(code);
+    if (!match) {
+      $("ask-error").textContent = "Zu diesem Code läuft gerade kein Match. Stimmt der Code?";
+      return;
+    }
+    $("ask").classList.add("hidden");
+    $("live").classList.remove("hidden");
+    history.replaceState(null, "", `?code=${code}`);
+    render(match);
+    clearInterval(timer);
+    timer = setInterval(async () => {
+      if (document.hidden) return;
+      try { const next = await fetchMatch(code); if (next) render(next); } catch (_) {}
+    }, POLL_MS);
+  } catch (error) {
+    $("ask-error").textContent = "Der Spielstand lässt sich gerade nicht laden. Bitte gleich noch einmal versuchen.";
+  }
+}
+
+function start() {
+  if (!API_TOKEN) {
+    $("ask-error").textContent = "Die Live-Ansicht im Browser wird gerade eingerichtet. Bis dahin geht Zuschauen in der Paredazo-App.";
+    return;
+  }
+  CloudKit.configure({
+    containers: [{
+      containerIdentifier: CONTAINER,
+      apiTokenAuth: { apiToken: API_TOKEN, persist: false },
+      environment: "production",
+    }],
+  });
+  database = CloudKit.getDefaultContainer().publicCloudDatabase;
+  const code = new URLSearchParams(location.search).get("code");
+  if (code && /^\d{4}$/.test(code)) { $("code").value = code; follow(code); }
+}
+
+$("form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const code = $("code").value.trim();
+  if (!/^\d{4}$/.test(code)) { $("ask-error").textContent = "Der Code hat vier Ziffern."; return; }
+  if (database) follow(code);
+});
+
+window.addEventListener("cloudkitloaded", start);
+if (window.CloudKit) start();
+</script>
+</body>
+</html>
